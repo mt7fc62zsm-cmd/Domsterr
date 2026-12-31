@@ -2,125 +2,145 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<title>Musikkarten Scanner</title>
+<title>Domsterr</title>
 <style>
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: system-ui, sans-serif;
-    background: #14141f;
-    color: #fff;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-height: 100vh;
-    padding: 16px;
-  }
-  h1 { font-size: 1.4rem; margin: 8px 0 16px; }
-  #box {
-    position: relative;
-    width: 100%;
-    max-width: 420px;
-    aspect-ratio: 1;
-    border-radius: 20px;
-    overflow: hidden;
-    background: #000;
-    border: 3px solid #6c5ce7;
-  }
-  video { width: 100%; height: 100%; object-fit: cover; }
-  #status { margin: 16px 0; text-align: center; min-height: 3em; }
-  button {
-    background: #6c5ce7;
-    color: #fff;
-    border: 0;
-    border-radius: 14px;
-    padding: 14px 24px;
-    font-size: 1.1rem;
-    margin: 6px;
-  }
-  #open { display: none; background: #1db954; }
+body{margin:0;padding:16px;background:#14141f;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+video{width:100%;max-width:420px;aspect-ratio:1;object-fit:cover;background:#000;border-radius:20px}
+button{display:block;margin:10px auto;width:100%;max-width:420px;padding:16px;border:0;border-radius:14px;font-size:1.1rem;background:#6c5ce7;color:#fff}
+[hidden]{display:none}
 </style>
 </head>
 <body>
-<h1>Musikkarten Scanner</h1>
-<div id="box"><video id="video" playsinline muted></video></div>
-<div id="status">Kamera wird gestartet ...</div>
-<button id="open">Song öffnen</button>
-<button id="again">Nächste Karte scannen</button>
+<h1>Domsterr</h1>
+<video id="video" playsinline muted></video>
+<p id="status">Bitte warten ...</p>
+<button id="login" hidden>Mit Spotify anmelden</button>
+<button id="scan" hidden>Karte scannen</button>
+<button id="retry" hidden>Nochmal abspielen</button>
+<button id="app" hidden>Spotify öffnen</button>
+<button id="pause" hidden>Pause</button>
 
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script>
-const video = document.getElementById('video');
-const statusEl = document.getElementById('status');
-const openBtn = document.getElementById('open');
-const againBtn = document.getElementById('again');
+const CLIENT_ID = 'a8b039e83cef45479494dcdca15a8935';
+const REDIRECT = 'https://mt7fc62zsm-cmd.github.io/Domsterr/';
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+let track = '', scanning = false;
 
-let scanning = false;
-let lastLink = '';
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
 
-async function startCamera() {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment' }
-    });
-    video.srcObject = stream;
-    await video.play();
-    scanning = true;
-    statusEl.textContent = 'Halte die Kamera auf den QR-Code.';
-    requestAnimationFrame(tick);
-  } catch (e) {
-    statusEl.textContent = 'Kamera nicht verfügbar. Bitte Zugriff erlauben und die Seite über HTTPS öffnen.';
+async function login() {
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+  localStorage.setItem('verifier', verifier);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: 'code', redirect_uri: REDIRECT,
+    scope: 'user-modify-playback-state user-read-playback-state',
+    code_challenge_method: 'S256', code_challenge: b64(hash)
+  });
+}
+
+async function getToken(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params })
+  });
+  if (!r.ok) return false;
+  const d = await r.json();
+  localStorage.setItem('access', d.access_token);
+  localStorage.setItem('expires', Date.now() + (d.expires_in - 60) * 1000);
+  if (d.refresh_token) localStorage.setItem('refresh', d.refresh_token);
+  return true;
+}
+
+async function api(path, options = {}) {
+  if (Date.now() > Number(localStorage.getItem('expires'))) {
+    const ok = await getToken({ grant_type: 'refresh_token', refresh_token: localStorage.getItem('refresh') });
+    if (!ok) { showLogin(); throw new Error('login'); }
   }
+  return fetch('https://api.spotify.com/v1/me/player' + path, {
+    ...options,
+    headers: { Authorization: 'Bearer ' + localStorage.getItem('access'), 'Content-Type': 'application/json' }
+  });
+}
+
+function showLogin() {
+  $('login').hidden = false;
+  $('scan').hidden = true;
+  say('Bitte bei Spotify anmelden.');
+}
+
+async function play() {
+  $('retry').hidden = $('app').hidden = true;
+  try {
+    const list = await (await api('/devices')).json();
+    const devices = list.devices || [];
+    const device = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0];
+    if (!device) return noDevice();
+    const r = await api('/play?device_id=' + device.id, {
+      method: 'PUT',
+      body: JSON.stringify({ uris: ['spotify:track:' + track] })
+    });
+    if (r.ok) { say('Läuft! Jetzt raten.'); $('pause').hidden = false; }
+    else if (r.status === 404) noDevice();
+    else { say('Spotify-Fehler ' + r.status + '. Premium aktiv?'); $('retry').hidden = false; }
+  } catch (e) {
+    if (e.message !== 'login') { say('Verbindungsfehler.'); $('retry').hidden = false; }
+  }
+}
+
+function noDevice() {
+  say('Spotify ist nicht aktiv. Öffne Spotify, komm zurück und tipp auf Nochmal abspielen.');
+  $('retry').hidden = $('app').hidden = false;
+}
+
+async function scan() {
+  $('retry').hidden = $('app').hidden = $('pause').hidden = true;
+  try {
+    if (!$('video').srcObject) {
+      $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    }
+    await $('video').play();
+  } catch (e) { return say('Bitte Kamerazugriff erlauben.'); }
+  say('Halte die Kamera auf den QR-Code.');
+  if (!scanning) { scanning = true; tick(); }
 }
 
 function tick() {
-  if (!scanning) return;
-  if (video.readyState === video.HAVE_ENOUGH_DATA) {
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const code = jsQR(img.data, img.width, img.height, {
-      inversionAttempts: 'dontInvert'
-    });
-    if (code && code.data) {
-      handleCode(code.data);
-      return;
-    }
+  const v = $('video');
+  if (v.readyState === v.HAVE_ENOUGH_DATA) {
+    canvas.width = v.videoWidth; canvas.height = v.videoHeight;
+    ctx.drawImage(v, 0, 0);
+    const code = jsQR(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
+    const match = code && code.data.match(/track[\/:]([A-Za-z0-9]{22})/);
+    if (match) { scanning = false; track = match[1]; play(); return; }
   }
   requestAnimationFrame(tick);
 }
 
-function handleCode(data) {
-  scanning = false;
-  lastLink = data;
-  if (navigator.vibrate) navigator.vibrate(80);
-  if (/^https?:\/\//i.test(data)) {
-    statusEl.textContent = 'Karte erkannt!';
-    openBtn.style.display = 'inline-block';
-    window.location.href = data;
-  } else {
-    statusEl.textContent = 'Kein gültiger Link auf dieser Karte.';
+$('login').onclick = login;
+$('scan').onclick = scan;
+$('retry').onclick = play;
+$('app').onclick = () => location.href = 'spotify:';
+$('pause').onclick = () => api('/pause', { method: 'PUT' });
+
+(async () => {
+  const code = new URLSearchParams(location.search).get('code');
+  if (code) {
+    await getToken({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT,
+      code_verifier: localStorage.getItem('verifier') });
+    history.replaceState(null, '', REDIRECT);
   }
-}
-
-openBtn.addEventListener('click', () => {
-  if (lastLink) window.location.href = lastLink;
-});
-
-againBtn.addEventListener('click', () => {
-  openBtn.style.display = 'none';
-  statusEl.textContent = 'Halte die Kamera auf den QR-Code.';
-  scanning = true;
-  requestAnimationFrame(tick);
-});
-
-startCamera();
+  if (!localStorage.getItem('refresh')) return showLogin();
+  $('scan').hidden = false;
+  say('Bereit.');
+})();
 </script>
 </body>
 </html>
