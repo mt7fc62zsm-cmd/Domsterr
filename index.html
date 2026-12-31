@@ -9,6 +9,9 @@
 body{margin:0;padding:16px;background:#14141f;color:#fff;font-family:system-ui,sans-serif;text-align:center}
 video{width:100%;max-width:420px;aspect-ratio:1;object-fit:cover;background:#000;border-radius:20px}
 button{display:block;margin:10px auto;width:100%;max-width:420px;padding:16px;border:0;border-radius:14px;font-size:1.1rem;background:#6c5ce7;color:#fff}
+.opt{display:flex;gap:8px;max-width:420px;margin:0 auto}
+.opt button{background:#2d2d40;padding:12px 4px;font-size:1rem}
+button.on,.opt button.on{background:#1db954}
 [hidden]{display:none}
 </style>
 </head>
@@ -16,6 +19,9 @@ button{display:block;margin:10px auto;width:100%;max-width:420px;padding:16px;bo
 <h1>Domsterr</h1>
 <video id="video" playsinline muted></video>
 <p id="status">Bitte warten ...</p>
+<div class="opt"><button id="random">Zufällig</button><button id="chorus">Refrain</button></div>
+<div class="opt"><button id="t30">Timer 30 s</button><button id="t60">Timer 1 min</button></div>
+<button id="stay">Angemeldet bleiben</button>
 <button id="login" hidden>Mit Spotify anmelden</button>
 <button id="scan" hidden>Karte scannen</button>
 <button id="retry" hidden>Nochmal abspielen</button>
@@ -30,7 +36,40 @@ const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
-let track = '', scanning = false;
+let track = '', scanning = false, timer;
+const CHORUS = { '4u7EnebtmKWzUH433cf5Qv': 55, '4uLU6hMCjMI75M1A2tKUQC': 43, '3n3Ppam7vgaVa1iaRUc9Lp': 63 };
+const pref = k => localStorage.getItem(k) || '';
+const store = () => pref('stay') === '0' ? sessionStorage : localStorage;
+const KEYS = ['access', 'expires', 'refresh'];
+
+function paint() {
+  $('random').className = pref('start') === 'random' ? 'on' : '';
+  $('chorus').className = pref('start') === 'chorus' ? 'on' : '';
+  $('t30').className = pref('timer') === '30' ? 'on' : '';
+  $('t60').className = pref('timer') === '60' ? 'on' : '';
+  $('stay').className = pref('stay') === '0' ? '' : 'on';
+}
+function toggle(key, value) {
+  localStorage.setItem(key, pref(key) === value ? '' : value);
+  paint();
+}
+function toggleStay() {
+  const from = store();
+  localStorage.setItem('stay', pref('stay') === '0' ? '1' : '0');
+  const to = store();
+  KEYS.forEach(k => { const v = from.getItem(k); if (v) { to.setItem(k, v); from.removeItem(k); } });
+  paint();
+}
+function startMs() {
+  if (pref('start') === 'random') return (15 + Math.floor(Math.random() * 105)) * 1000;
+  if (pref('start') === 'chorus') return (CHORUS[track] || 60) * 1000;
+  return 0;
+}
+function stop() {
+  clearTimeout(timer);
+  $('pause').hidden = true;
+  return api('/pause', { method: 'PUT' });
+}
 
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
   .replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
@@ -53,20 +92,20 @@ async function getToken(params) {
   });
   if (!r.ok) return false;
   const d = await r.json();
-  localStorage.setItem('access', d.access_token);
-  localStorage.setItem('expires', Date.now() + (d.expires_in - 60) * 1000);
-  if (d.refresh_token) localStorage.setItem('refresh', d.refresh_token);
+  store().setItem('access', d.access_token);
+  store().setItem('expires', Date.now() + (d.expires_in - 60) * 1000);
+  if (d.refresh_token) store().setItem('refresh', d.refresh_token);
   return true;
 }
 
 async function api(path, options = {}) {
-  if (Date.now() > Number(localStorage.getItem('expires'))) {
-    const ok = await getToken({ grant_type: 'refresh_token', refresh_token: localStorage.getItem('refresh') });
+  if (Date.now() > Number(store().getItem('expires'))) {
+    const ok = await getToken({ grant_type: 'refresh_token', refresh_token: store().getItem('refresh') });
     if (!ok) { showLogin(); throw new Error('login'); }
   }
   return fetch('https://api.spotify.com/v1/me/player' + path, {
     ...options,
-    headers: { Authorization: 'Bearer ' + localStorage.getItem('access'), 'Content-Type': 'application/json' }
+    headers: { Authorization: 'Bearer ' + store().getItem('access'), 'Content-Type': 'application/json' }
   });
 }
 
@@ -85,9 +124,12 @@ async function play() {
     if (!device) return noDevice();
     const r = await api('/play?device_id=' + device.id, {
       method: 'PUT',
-      body: JSON.stringify({ uris: ['spotify:track:' + track] })
+      body: JSON.stringify({ uris: ['spotify:track:' + track], position_ms: startMs() })
     });
-    if (r.ok) { say('Läuft! Jetzt raten.'); $('pause').hidden = false; }
+    if (r.ok) { say('Läuft! Jetzt raten.'); $('pause').hidden = false;
+      clearTimeout(timer);
+      if (pref('timer')) timer = setTimeout(() => { stop(); say('Zeit ist um!'); }, pref('timer') * 1000);
+    }
     else if (r.status === 404) noDevice();
     else { say('Spotify-Fehler ' + r.status + '. Premium aktiv?'); $('retry').hidden = false; }
   } catch (e) {
@@ -101,7 +143,8 @@ function noDevice() {
 }
 
 async function scan() {
-  $('retry').hidden = $('app').hidden = $('pause').hidden = true;
+  if (!$('pause').hidden) stop().catch(() => {});
+  $('retry').hidden = $('app').hidden = true;
   try {
     if (!$('video').srcObject) {
       $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
@@ -128,7 +171,13 @@ $('login').onclick = login;
 $('scan').onclick = scan;
 $('retry').onclick = play;
 $('app').onclick = () => location.href = 'spotify:';
-$('pause').onclick = () => api('/pause', { method: 'PUT' });
+$('pause').onclick = () => { stop(); say('Pausiert.'); };
+$('random').onclick = () => toggle('start', 'random');
+$('chorus').onclick = () => toggle('start', 'chorus');
+$('t30').onclick = () => toggle('timer', '30');
+$('t60').onclick = () => toggle('timer', '60');
+$('stay').onclick = toggleStay;
+paint();
 
 (async () => {
   const code = new URLSearchParams(location.search).get('code');
@@ -137,7 +186,7 @@ $('pause').onclick = () => api('/pause', { method: 'PUT' });
       code_verifier: localStorage.getItem('verifier') });
     history.replaceState(null, '', REDIRECT);
   }
-  if (!localStorage.getItem('refresh')) return showLogin();
+  if (!store().getItem('refresh')) return showLogin();
   $('scan').hidden = false;
   say('Bereit.');
 })();
